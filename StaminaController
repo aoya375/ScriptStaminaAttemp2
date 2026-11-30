@@ -1,0 +1,520 @@
+-- Discord: pizpala | Roblox: Omundo_fantastico
+--[[
+	StaminaController.lua
+	Modular client-side stamina and movement controller for Roblox Studio (Lua).
+
+	Core Features:
+	- Continuous sprint drainage scaled by DeltaTime.
+	- Jump stamina cost that prevents jumping when exhausted or lacking stamina.
+	- Adaptive regeneration: recovers stamina faster while the character is idle.
+	- Built-in keyboard (LeftShift) and mobile touch button support via ContextActionService.
+	- Temporary or persistent modifier system (e.g., encumbrance, potions, status zones).
+	- Lifecycle and connection cleanup to prevent memory leaks across respawns.
+]]
+
+-- Services are cached at the top of the module to avoid repeated GetService lookups during frame updates.
+local ContextActionService = game:GetService("ContextActionService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+-- Dedicated action name prevents collisions if other scripts also bind actions through ContextActionService.
+local SPRINT_ACTION_NAME = "StaminaController_SprintAction"
+
+local StaminaController = {}
+StaminaController.__index = StaminaController
+
+-- Balanced baseline values so the controller works immediately without requiring custom configuration.
+local DEFAULT_CONFIG = {
+	MaxStamina = 100,
+	DrainRate = 20,
+	JumpCost = 14,
+	RegenRate = 15,
+	IdleRegenMultiplier = 1.45,
+	RegenDelay = 1.2,
+	WalkSpeed = 16,
+	SprintSpeed = 26,
+	DefaultJumpPower = 50,
+	ExhaustedThreshold = 20,
+	MinMoveMagnitude = 0.05,
+	SprintKey = Enum.KeyCode.LeftShift,
+	CreateMobileButton = true,
+	AllowSprintWhileSwimming = false,
+	AllowSprintWhileClimbing = true,
+}
+
+-- Validates and clamps user-provided settings so invalid inputs (such as negative speeds or zero max stamina)
+-- cannot break simulation math or produce unintended movement values.
+local function sanitizeConfig(rawConfig)
+	local config = table.clone(DEFAULT_CONFIG)
+	if type(rawConfig) ~= "table" then
+		return config
+	end
+
+	-- Only copy keys that exist in DEFAULT_CONFIG and match the expected Lua type to prevent silent typos.
+	for key, value in pairs(rawConfig) do
+		local defaultValue = config[key]
+		if defaultValue ~= nil and type(value) == type(defaultValue) then
+			config[key] = value
+		end
+	end
+
+	config.MaxStamina = math.max(1, config.MaxStamina)
+	config.DrainRate = math.max(0, config.DrainRate)
+	config.JumpCost = math.max(0, config.JumpCost)
+	config.RegenRate = math.max(0, config.RegenRate)
+	config.IdleRegenMultiplier = math.max(1, config.IdleRegenMultiplier)
+	config.RegenDelay = math.max(0, config.RegenDelay)
+	config.WalkSpeed = math.max(0, config.WalkSpeed)
+	-- SprintSpeed is forced to be at least WalkSpeed so sprinting never accidentally slows the player down.
+	config.SprintSpeed = math.max(config.WalkSpeed, config.SprintSpeed)
+	config.DefaultJumpPower = math.max(0, config.DefaultJumpPower)
+	config.ExhaustedThreshold = math.clamp(config.ExhaustedThreshold, 0, config.MaxStamina)
+	config.MinMoveMagnitude = math.clamp(config.MinMoveMagnitude, 0, 1)
+
+	return config
+end
+
+-- Safely resolves a living Humanoid; returning nil prevents errors during respawn transitions or after death.
+local function getActiveHumanoid()
+	local player = Players.LocalPlayer
+	if not player then
+		return nil
+	end
+
+	local character = player.Character
+	if not character then
+		return nil
+	end
+
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return nil
+	end
+
+	return humanoid
+end
+
+-- Creates an isolated controller instance with its own state tables so separate instances never interfere.
+function StaminaController.new(customConfig)
+	local config = sanitizeConfig(customConfig)
+
+	local self = setmetatable({}, StaminaController)
+	self.Config = config
+	self.Stamina = config.MaxStamina
+	self.IsSprinting = false
+	self.IsExhausted = false
+	self.SprintInputHeld = false
+	self.LastDrainTime = 0
+	self.IsRunning = false
+	-- Connections are split into global and per-character arrays so respawning only cleans up character signals.
+	self.Connections = {}
+	self.CharacterConnections = {}
+	self.Modifiers = {}
+	-- BindableEvents allow UI and VFX scripts to react on state changes instead of polling every frame.
+	self.OnStaminaChanged = Instance.new("BindableEvent")
+	self.OnExhaustedStateChanged = Instance.new("BindableEvent")
+
+	return self
+end
+
+-- Dispatches current stamina values and movement flags so external UI bars stay synchronized.
+function StaminaController:EmitStaminaChanged()
+	self.OnStaminaChanged:Fire(
+		self.Stamina,
+		self.Config.MaxStamina,
+		self.IsExhausted,
+		self.IsSprinting
+	)
+end
+
+-- Guards against redundant signal fires by checking whether the exhaustion state actually changed.
+function StaminaController:SetExhaustedState(exhausted)
+	if self.IsExhausted == exhausted then
+		return
+	end
+
+	self.IsExhausted = exhausted
+	self.OnExhaustedStateChanged:Fire(exhausted)
+end
+
+-- Registers or overwrites a modifier by Id; shallow-copying the fields prevents external table mutations
+-- from unexpectedly altering active modifier state.
+function StaminaController:SetModifier(modifier)
+	assert(type(modifier) == "table" and type(modifier.Id) == "string" and #modifier.Id > 0, "StaminaModifier requires a valid non-empty Id.")
+
+	self.Modifiers[modifier.Id] = {
+		Id = modifier.Id,
+		DrainMultiplier = modifier.DrainMultiplier,
+		RegenMultiplier = modifier.RegenMultiplier,
+		SpeedOverride = modifier.SpeedOverride,
+		ExpiresAt = modifier.ExpiresAt,
+	}
+end
+
+-- Immediately removes an active modifier by Id (useful when exiting a status zone or clearing a debuff).
+function StaminaController:RemoveModifier(modifierId)
+	self.Modifiers[modifierId] = nil
+end
+
+-- Uses monotonic os.clock() timestamps rather than os.time() so sub-second timers remain accurate and
+-- unaffected by system clock adjustments.
+function StaminaController:PruneExpiredModifiers(now)
+	for id, modifier in pairs(self.Modifiers) do
+		if modifier.ExpiresAt ~= nil and now >= modifier.ExpiresAt then
+			self.Modifiers[id] = nil
+		end
+	end
+end
+
+-- Aggregates active modifiers: drain/regen multipliers stack multiplicatively, while SpeedOverride selects
+-- the lowest speed so a slow/root effect cannot be bypassed by a faster override.
+function StaminaController:GetEffectiveMultipliers()
+	local drainMult = 1
+	local regenMult = 1
+	local speedOverride = nil
+
+	for _, modifier in pairs(self.Modifiers) do
+		if modifier.DrainMultiplier ~= nil then
+			drainMult = drainMult * math.max(0, modifier.DrainMultiplier)
+		end
+		if modifier.RegenMultiplier ~= nil then
+			regenMult = regenMult * math.max(0, modifier.RegenMultiplier)
+		end
+		if modifier.SpeedOverride ~= nil then
+			local clampedSpeed = math.max(0, modifier.SpeedOverride)
+			if speedOverride ~= nil then
+				speedOverride = math.min(speedOverride, clampedSpeed)
+			else
+				speedOverride = clampedSpeed
+			end
+		end
+	end
+
+	return drainMult, regenMult, speedOverride
+end
+
+-- Prevents sprinting during Humanoid states where sprinting conflicts with physics or game rules.
+function StaminaController:IsStateAllowedToSprint(humanoid)
+	local state = humanoid:GetState()
+
+	if state == Enum.HumanoidStateType.Swimming and not self.Config.AllowSprintWhileSwimming then
+		return false
+	end
+
+	if state == Enum.HumanoidStateType.Climbing and not self.Config.AllowSprintWhileClimbing then
+		return false
+	end
+
+	if state == Enum.HumanoidStateType.Seated or state == Enum.HumanoidStateType.Dead then
+		return false
+	end
+
+	return true
+end
+
+-- Centralizes sprint eligibility checks so input and update steps enforce identical stamina and movement rules.
+function StaminaController:CanSprint(humanoid)
+	local activeHumanoid = humanoid or getActiveHumanoid()
+	if not activeHumanoid then
+		return false
+	end
+
+	-- Once exhausted, sprinting remains locked until stamina recovers back up to ExhaustedThreshold.
+	if self.IsExhausted or self.Stamina <= 0 then
+		return false
+	end
+
+	-- Holding the sprint key while standing still should not waste stamina.
+	if activeHumanoid.MoveDirection.Magnitude <= self.Config.MinMoveMagnitude then
+		return false
+	end
+
+	if not self:IsStateAllowedToSprint(activeHumanoid) then
+		return false
+	end
+
+	return true
+end
+
+-- Synchronizes Humanoid WalkSpeed and jump capability with current stamina, modifiers, and exhaustion state.
+function StaminaController:ApplyHumanoidMovement(humanoid)
+	local activeHumanoid = humanoid or getActiveHumanoid()
+	if not activeHumanoid then
+		return
+	end
+
+	local _, _, speedOverride = self:GetEffectiveMultipliers()
+	if speedOverride ~= nil then
+		activeHumanoid.WalkSpeed = speedOverride
+	elseif self.IsSprinting then
+		activeHumanoid.WalkSpeed = self.Config.SprintSpeed
+	else
+		activeHumanoid.WalkSpeed = self.Config.WalkSpeed
+	end
+
+	-- Zeroing JumpPower/JumpHeight prevents the player from jumping when stamina is lower than JumpCost.
+	if self.Config.JumpCost > 0 then
+		local canJump = not self.IsExhausted and self.Stamina >= self.Config.JumpCost
+		if activeHumanoid.UseJumpPower then
+			activeHumanoid.JumpPower = canJump and self.Config.DefaultJumpPower or 0
+		else
+			activeHumanoid.JumpHeight = canJump and 7.2 or 0
+		end
+	end
+end
+
+-- Deducts an instant stamina cost for discrete actions (jumps, dashes, abilities); returns false if insufficient.
+function StaminaController:ConsumeStamina(amount)
+	if amount <= 0 then
+		return true
+	end
+
+	if self.IsExhausted or self.Stamina < amount then
+		return false
+	end
+
+	self.Stamina = math.max(0, self.Stamina - amount)
+	-- Resetting LastDrainTime delays stamina regeneration so consecutive actions carry a real stamina penalty.
+	self.LastDrainTime = os.clock()
+
+	if self.Stamina <= 0 then
+		self.IsSprinting = false
+		self:SetExhaustedState(true)
+	end
+
+	self:ApplyHumanoidMovement()
+	self:EmitStaminaChanged()
+	return true
+end
+
+-- Restores stamina (for pickups, potions, or scripted rewards) and clears exhaustion once the threshold is reached.
+function StaminaController:AddStamina(amount)
+	if amount <= 0 then
+		return
+	end
+
+	local previous = self.Stamina
+	self.Stamina = math.min(self.Config.MaxStamina, self.Stamina + amount)
+
+	if self.IsExhausted and self.Stamina >= self.Config.ExhaustedThreshold then
+		self:SetExhaustedState(false)
+	end
+
+	if self.Stamina ~= previous then
+		self:ApplyHumanoidMovement()
+		self:EmitStaminaChanged()
+	end
+end
+
+-- Returns a normalized 0..1 ratio so UI bars can scale directly without duplicating division math.
+function StaminaController:GetStaminaRatio()
+	return self.Stamina / self.Config.MaxStamina
+end
+
+-- Frame-stepped state machine: prunes expired modifiers, handles sprint drainage or delayed/idle regeneration,
+-- and keeps Humanoid movement properties updated.
+function StaminaController:Update(dt)
+	if dt <= 0 then
+		return
+	end
+
+	local now = os.clock()
+	self:PruneExpiredModifiers(now)
+
+	local humanoid = getActiveHumanoid()
+	if not humanoid then
+		self.IsSprinting = false
+		return
+	end
+
+	local drainMult, regenMult = self:GetEffectiveMultipliers()
+	local wantsSprint = self.SprintInputHeld
+	local canSprintNow = wantsSprint and self:CanSprint(humanoid)
+
+	if canSprintNow then
+		self.IsSprinting = true
+		self.LastDrainTime = now
+
+		-- Scaling drain by dt ensures players lose stamina at the exact same rate regardless of frame rate.
+		local previous = self.Stamina
+		local drainAmount = self.Config.DrainRate * drainMult * dt
+		self.Stamina = math.max(0, self.Stamina - drainAmount)
+
+		-- Triggering exhaustion at 0 stamina prevents players from micro-tapping sprint at near-zero stamina.
+		if self.Stamina <= 0 then
+			self.IsSprinting = false
+			self:SetExhaustedState(true)
+		end
+
+		self:ApplyHumanoidMovement(humanoid)
+
+		if self.Stamina ~= previous then
+			self:EmitStaminaChanged()
+		end
+	else
+		local stateChanged = false
+		if self.IsSprinting then
+			self.IsSprinting = false
+			stateChanged = true
+		end
+
+		-- Enforce a cooldown (RegenDelay) after spending stamina before recovery starts, rewarding stamina management.
+		local elapsedSinceDrain = now - self.LastDrainTime
+		if elapsedSinceDrain >= self.Config.RegenDelay and self.Stamina < self.Config.MaxStamina then
+			local isIdle = humanoid.MoveDirection.Magnitude <= self.Config.MinMoveMagnitude
+			local idleBonus = isIdle and self.Config.IdleRegenMultiplier or 1
+			local regenAmount = self.Config.RegenRate * regenMult * idleBonus * dt
+
+			local previous = self.Stamina
+			self.Stamina = math.min(self.Config.MaxStamina, self.Stamina + regenAmount)
+
+			-- Requiring ExhaustedThreshold before clearing exhaustion prevents immediate sprint spam on recovery.
+			if self.IsExhausted and self.Stamina >= self.Config.ExhaustedThreshold then
+				self:SetExhaustedState(false)
+			end
+
+			if self.Stamina ~= previous then
+				stateChanged = true
+			end
+		end
+
+		self:ApplyHumanoidMovement(humanoid)
+
+		if stateChanged then
+			self:EmitStaminaChanged()
+		end
+	end
+end
+
+-- Disconnects previous character listeners before attaching new ones so respawns never leak memory or double-fire.
+function StaminaController:ClearCharacterConnections()
+	for _, conn in ipairs(self.CharacterConnections) do
+		conn:Disconnect()
+	end
+	table.clear(self.CharacterConnections)
+end
+
+-- Initializes stamina state for a newly spawned character and hooks Humanoid jumping and death signals.
+function StaminaController:OnCharacterAdded(character)
+	self:ClearCharacterConnections()
+
+	self.Stamina = self.Config.MaxStamina
+	self.IsSprinting = false
+	self.SprintInputHeld = false
+	self:SetExhaustedState(false)
+
+	-- Using a timeout on WaitForChild prevents infinite yields if a custom character rig lacks a standard Humanoid.
+	local humanoid = character:WaitForChild("Humanoid", 5)
+	if not humanoid then
+		return
+	end
+
+	self:ApplyHumanoidMovement(humanoid)
+	self:EmitStaminaChanged()
+
+	local jumpingConn = humanoid.Jumping:Connect(function(active)
+		if active and self.Config.JumpCost > 0 then
+			self:ConsumeStamina(self.Config.JumpCost)
+		end
+	end)
+	table.insert(self.CharacterConnections, jumpingConn)
+
+	local diedConn = humanoid.Died:Connect(function()
+		self.IsSprinting = false
+		self.SprintInputHeld = false
+		self:EmitStaminaChanged()
+	end)
+	table.insert(self.CharacterConnections, diedConn)
+end
+
+-- Binds sprint input via ContextActionService (returning Pass so other keybind listeners are not blocked)
+-- and optionally generates a mobile touch button.
+function StaminaController:BindInput()
+	ContextActionService:BindAction(
+		SPRINT_ACTION_NAME,
+		function(_actionName, inputState, _inputObject)
+			if inputState == Enum.UserInputState.Begin then
+				self.SprintInputHeld = true
+			elseif inputState == Enum.UserInputState.End or inputState == Enum.UserInputState.Cancel then
+				self.SprintInputHeld = false
+			end
+			return Enum.ContextActionResult.Pass
+		end,
+		self.Config.CreateMobileButton,
+		self.Config.SprintKey
+	)
+
+	if self.Config.CreateMobileButton then
+		ContextActionService:SetTitle(SPRINT_ACTION_NAME, "Sprint")
+	end
+end
+
+-- Removes the ContextActionService binding so keyboard listeners and mobile touch buttons are cleaned up.
+function StaminaController:UnbindInput()
+	ContextActionService:UnbindAction(SPRINT_ACTION_NAME)
+end
+
+-- Starts input bindings, the Heartbeat simulation loop, and character lifecycle listeners (safe to call repeatedly).
+function StaminaController:Start()
+	if self.IsRunning then
+		self:Stop()
+	end
+
+	self.IsRunning = true
+	self:BindInput()
+
+	local heartbeatConn = RunService.Heartbeat:Connect(function(dt)
+		self:Update(dt)
+	end)
+	table.insert(self.Connections, heartbeatConn)
+
+	local player = Players.LocalPlayer
+	if player then
+		-- task.defer avoids race conditions if the character model is still finishing initial replication.
+		if player.Character then
+			task.defer(function()
+				if self.IsRunning and player.Character then
+					self:OnCharacterAdded(player.Character)
+				end
+			end)
+		end
+
+		local charAddedConn = player.CharacterAdded:Connect(function(character)
+			self:OnCharacterAdded(character)
+		end)
+		table.insert(self.Connections, charAddedConn)
+	end
+end
+
+-- Stops the simulation loop, disconnects active events, and restores default WalkSpeed and JumpPower.
+function StaminaController:Stop()
+	self.IsRunning = false
+	self:UnbindInput()
+	self:ClearCharacterConnections()
+
+	for _, conn in ipairs(self.Connections) do
+		conn:Disconnect()
+	end
+	table.clear(self.Connections)
+
+	self.IsSprinting = false
+	self.SprintInputHeld = false
+
+	local humanoid = getActiveHumanoid()
+	if humanoid then
+		humanoid.WalkSpeed = self.Config.WalkSpeed
+		if humanoid.UseJumpPower then
+			humanoid.JumpPower = self.Config.DefaultJumpPower
+		end
+	end
+end
+
+-- Performs complete teardown by stopping active loops, clearing modifiers, and destroying BindableEvents.
+function StaminaController:Destroy()
+	self:Stop()
+	table.clear(self.Modifiers)
+	self.OnStaminaChanged:Destroy()
+	self.OnExhaustedStateChanged:Destroy()
+end
+
+return StaminaController
